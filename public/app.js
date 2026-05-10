@@ -15,6 +15,9 @@ let lastCelebrationKey = "";
 let unreadChatCount = 0;
 let chatStickToBottom = true;
 let shouldFocusChat = false;
+let sidePanelOpen = false;
+let bottomPanelOpen = false;
+let lastCanAct = false;
 
 const app = document.querySelector("#app");
 
@@ -78,6 +81,11 @@ function setState(nextState) {
   }
   updateChatArrival(previousState, nextState, wasChatNearBottom, previousLastChatId);
   maybeStartWinCelebration(previousState, nextState);
+  const canAct = Boolean(nextState?.me?.canAct);
+  if (canAct && !lastCanAct) {
+    bottomPanelOpen = true;
+  }
+  lastCanAct = canAct;
 }
 
 async function request(url, options = {}) {
@@ -101,19 +109,29 @@ function render() {
   const viewState = captureRenderState();
   const joined = Boolean(state && state.me);
   app.innerHTML = `
-    <main class="shell">
+    <main class="shell${sidePanelOpen ? " side-open" : ""}${bottomPanelOpen ? " bottom-open" : ""}">
       ${renderHeader(joined)}
-      <section class="layout">
-        <div class="table-wrap">
-          ${renderTable()}
-          ${renderActionPanel()}
-        </div>
-        <aside class="side-panel">
+      <div class="table-wrap">
+        ${renderTable()}
+      </div>
+      <aside class="side-panel" aria-label="信息侧栏">
+        <button class="drawer-handle side-handle" data-action="toggle-side-panel" aria-expanded="${sidePanelOpen}" aria-label="${sidePanelOpen ? "收起信息侧栏" : "展开信息侧栏"}" title="${sidePanelOpen ? "收起信息侧栏" : "展开信息侧栏"}">
+          ${sidePanelOpen ? "&rsaquo;" : "&lsaquo;"}
+        </button>
+        <div class="side-panel-scroll">
           ${renderRoomPanel()}
           ${renderChatPanel()}
           ${renderHistoryPanel()}
           ${renderLogPanel()}
-        </aside>
+        </div>
+      </aside>
+      <section class="bottom-panel" aria-label="操作底栏">
+        <button class="drawer-handle bottom-handle" data-action="toggle-bottom-panel" aria-expanded="${bottomPanelOpen}" aria-label="${bottomPanelOpen ? "收起操作底栏" : "展开操作底栏"}" title="${bottomPanelOpen ? "收起操作底栏" : "展开操作底栏"}">
+          ${bottomPanelOpen ? "&#8964;" : "&#8963;"}
+        </button>
+        <div class="bottom-panel-body">
+          ${renderActionPanel()}
+        </div>
       </section>
     </main>
     ${joined ? "" : renderJoinModal()}
@@ -134,7 +152,6 @@ function renderHeader(joined) {
       </div>
       <div class="top-actions">
         ${joined ? `<span class="pill">${escapeHtml(state.me.nickname)}</span>` : ""}
-        ${joined ? `<button class="ghost-btn" data-action="copy-url">复制桌子地址</button>` : ""}
         ${joined ? `<button class="ghost-btn" data-action="rename">改昵称</button>` : ""}
       </div>
     </header>
@@ -632,6 +649,18 @@ document.addEventListener("click", async (event) => {
   const action = button.dataset.action;
 
   try {
+    if (action === "toggle-side-panel") {
+      sidePanelOpen = !sidePanelOpen;
+      render();
+      return;
+    }
+
+    if (action === "toggle-bottom-panel") {
+      bottomPanelOpen = !bottomPanelOpen;
+      render();
+      return;
+    }
+
     if (action === "sit") {
       const result = await post("/api/seat", { seat: Number(button.dataset.seat) });
       setState(result.state);
@@ -710,11 +739,6 @@ document.addEventListener("click", async (event) => {
       });
       setState(result.state);
       render();
-    }
-
-    if (action === "copy-url") {
-      await navigator.clipboard.writeText(location.origin);
-      showNotice("已复制桌子地址");
     }
 
     if (action === "chat-scroll-bottom") {
@@ -952,7 +976,7 @@ function fitTableStage() {
   const table = document.querySelector(".poker-table");
   const stage = document.querySelector("#tableStage");
   if (!table || !stage) return;
-  const scale = Math.min(table.clientWidth / 1040, table.clientHeight / 680, 1);
+  const scale = Math.min(table.clientWidth / 1040, table.clientHeight / 680);
   stage.style.setProperty("--table-scale", String(Math.max(0.1, scale)));
 }
 

@@ -1,0 +1,18 @@
+{
+  "name": "lan-texas-holdem",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight LAN Texas Hold'em poker table.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test/evaluator.test.js && node test/game-flow.test.js"
+  },
+  "keywords": [
+    "poker",
+    "texas-holdem",
+    "lan"
+  ],
+  "license": "UNLICENSED"
+}

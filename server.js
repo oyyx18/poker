@@ -3,16 +3,24 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const {
+  advanceRoomClock,
   applyAction,
   createRoom,
   getClientState,
   joinRoom,
+  kickOfflinePlayer,
   leaveSeat,
   normalizeRoom,
+  pauseRoom,
+  restartGame,
+  resumeRoom,
   seatPlayer,
+  sendChatMessage,
   setConnected,
+  setNextHandMode,
   setPlayerStack,
   startHand,
+  transferHost,
   updateConfig
 } = require("./src/game");
 
@@ -28,7 +36,7 @@ const clients = new Map();
 function loadRoom() {
   try {
     if (fs.existsSync(STATE_FILE)) {
-      return normalizeRoom(JSON.parse(fs.readFileSync(STATE_FILE, "utf8")));
+      return normalizeRoom(JSON.parse(fs.readFileSync(STATE_FILE, "utf8")), { resetConnections: true });
     }
   } catch (error) {
     console.warn("Failed to load state, starting a new room:", error.message);
@@ -133,8 +141,43 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { state: getClientState(room, token) });
     }
 
+    if (url.pathname === "/api/pause") {
+      mutate(() => pauseRoom(room, token));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/resume") {
+      mutate(() => resumeRoom(room, token));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/next-hand-mode") {
+      mutate(() => setNextHandMode(room, token, body.mode));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/restart-game") {
+      mutate(() => restartGame(room, token));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/kick") {
+      mutate(() => kickOfflinePlayer(room, token, body.playerId));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/transfer-host") {
+      mutate(() => transferHost(room, token, body.playerId));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
     if (url.pathname === "/api/action") {
       mutate(() => applyAction(room, token, body.action, body.amount));
+      return sendJson(res, 200, { state: getClientState(room, token) });
+    }
+
+    if (url.pathname === "/api/chat") {
+      mutate(() => sendChatMessage(room, token, body.message));
       return sendJson(res, 200, { state: getClientState(room, token) });
     }
 
@@ -200,6 +243,17 @@ setInterval(() => {
     }
   }
 }, 25000).unref();
+
+setInterval(() => {
+  try {
+    if (advanceRoomClock(room)) {
+      saveRoom();
+      broadcastState();
+    }
+  } catch (error) {
+    console.error("Failed to advance room clock:", error);
+  }
+}, 250).unref();
 
 function serveStatic(req, res, url) {
   const requestPath = url.pathname === "/" ? "/index.html" : url.pathname;

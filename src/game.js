@@ -2,6 +2,13 @@ const crypto = require("node:crypto");
 
 const MAX_SEATS = 9;
 const ACTIVE_STATUSES = new Set(["preflop", "flop", "turn", "river"]);
+const PAUSED_STATUS = "paused";
+const DEFAULT_ACTION_TIMEOUT_SECONDS = 30;
+const MIN_ACTION_TIMEOUT_SECONDS = 3;
+const MAX_ACTION_TIMEOUT_SECONDS = 300;
+const AUTO_NEXT_HAND_DELAY_MS = 3000;
+const HOST_REASSIGN_GRACE_MS = 15000;
+const NEXT_HAND_MODES = new Set(["auto", "manual"]);
 const RANK_VALUES = {
   "2": 2,
   "3": 3,
@@ -29,15 +36,22 @@ function createRoom() {
       maxSeats: MAX_SEATS,
       startingStack: 2000,
       smallBlind: 10,
-      bigBlind: 20
+      bigBlind: 20,
+      actionTimeout: DEFAULT_ACTION_TIMEOUT_SECONDS
     },
     seats: Array(MAX_SEATS).fill(null),
     players: {},
+    hostPlayerId: null,
+    hostGraceOnDisconnect: false,
+    hostReassignGraceUntil: null,
     handNo: 0,
+    nextHandMode: "auto",
     dealerSeat: null,
     smallBlindSeat: null,
     bigBlindSeat: null,
     actionSeat: null,
+    actionDeadlineAt: null,
+    nextHandAt: null,
     currentBet: 0,
     minRaise: 20,
     board: [],
@@ -48,18 +62,28 @@ function createRoom() {
     pots: [],
     winners: [],
     logs: [],
+    chatMessages: [],
     handHistory: [],
+    pause: null,
     createdAt: now(),
     updatedAt: now()
   };
 }
 
-function normalizeRoom(input) {
-  const room = { ...createRoom(), ...(input || {}) };
-  room.config = { ...createRoom().config, ...(room.config || {}) };
+function normalizeRoom(input, options = {}) {
+  const defaults = createRoom();
+  const room = { ...defaults, ...(input || {}) };
+  room.config = { ...defaults.config, ...(room.config || {}) };
   room.seats = Array.from({ length: MAX_SEATS }, (_, index) => room.seats?.[index] || null);
   room.players = room.players || {};
+  room.hostPlayerId =
+    room.hostPlayerId && room.players[room.hostPlayerId]
+      ? room.hostPlayerId
+      : Object.values(room.players).find((player) => player.isHost)?.id || null;
+  room.hostGraceOnDisconnect = Boolean(room.hostGraceOnDisconnect);
+  room.hostReassignGraceUntil = room.hostReassignGraceUntil || null;
   room.logs = room.logs || [];
+  room.chatMessages = Array.isArray(room.chatMessages) ? room.chatMessages : [];
   room.handHistory = room.handHistory || [];
   room.board = room.board || [];
   room.deck = room.deck || [];
@@ -67,16 +91,43 @@ function normalizeRoom(input) {
   room.pots = room.pots || [];
   room.winners = room.winners || [];
   room.minRaise = room.minRaise || room.config.bigBlind;
+  room.actionDeadlineAt = room.actionDeadlineAt || null;
+  room.nextHandAt = room.nextHandAt || null;
+  room.nextHandMode = NEXT_HAND_MODES.has(room.nextHandMode) ? room.nextHandMode : "auto";
+  room.pause = room.status === PAUSED_STATUS && room.pause && typeof room.pause === "object" ? room.pause : null;
+  if (room.status === PAUSED_STATUS && !room.pause) {
+    room.status = "waiting";
+  }
+
+  if (!Number.isInteger(room.config.actionTimeout)) {
+    room.config.actionTimeout = DEFAULT_ACTION_TIMEOUT_SECONDS;
+  }
+  room.config.actionTimeout = clampNumber(
+    room.config.actionTimeout,
+    MIN_ACTION_TIMEOUT_SECONDS,
+    MAX_ACTION_TIMEOUT_SECONDS
+  );
 
   for (const player of Object.values(room.players)) {
     player.holeCards = player.holeCards || [];
     player.currentBet = player.currentBet || 0;
     player.totalBet = player.totalBet || 0;
     player.lastAction = player.lastAction || "";
-    player.connected = Boolean(player.connected);
+    player.connected = options.resetConnections ? false : Boolean(player.connected);
+    player.pendingRemoval = Boolean(player.pendingRemoval);
+    player.winStreak = Number.isInteger(player.winStreak) && player.winStreak > 0 ? player.winStreak : 0;
+    player.bestWinStreak =
+      Number.isInteger(player.bestWinStreak) && player.bestWinStreak > 0 ? player.bestWinStreak : player.winStreak;
+    player.hostDisconnectedAt = player.hostDisconnectedAt || null;
   }
 
   ensureHost(room, false);
+  if (ACTIVE_STATUSES.has(room.status) && room.actionSeat !== null && !room.actionDeadlineAt) {
+    setActionSeat(room, room.actionSeat);
+  }
+  if (!ACTIVE_STATUSES.has(room.status)) {
+    room.actionDeadlineAt = null;
+  }
 
   return room;
 }
@@ -89,6 +140,9 @@ function joinRoom(room, nickname, existingToken) {
       existing.nickname = cleanName;
       existing.connected = true;
       existing.lastSeenAt = now();
+      if (room.hostPlayerId === existing.id) {
+        existing.hostDisconnectedAt = null;
+      }
       ensureHost(room, true);
       addLog(room, `${existing.nickname} 重新连接`);
       return existing;
@@ -103,6 +157,7 @@ function joinRoom(room, nickname, existingToken) {
     stack: room.config.startingStack,
     seat: null,
     isHost: playerCount === 0,
+    hostDisconnectedAt: null,
     connected: true,
     lastSeenAt: now(),
     inHand: false,
@@ -112,9 +167,14 @@ function joinRoom(room, nickname, existingToken) {
     currentBet: 0,
     totalBet: 0,
     holeCards: [],
-    lastAction: ""
+    lastAction: "",
+    winStreak: 0,
+    bestWinStreak: 0
   };
   room.players[player.id] = player;
+  if (player.isHost) {
+    room.hostPlayerId = player.id;
+  }
   ensureHost(room, true);
   addLog(room, `${player.nickname} 加入房间`);
   return player;
@@ -125,15 +185,23 @@ function setConnected(room, token, connected) {
   if (!player) return;
   player.connected = connected;
   player.lastSeenAt = now();
+  if (room.hostPlayerId === player.id) {
+    player.hostDisconnectedAt = connected ? null : now();
+    room.hostReassignGraceUntil =
+      !connected && room.hostGraceOnDisconnect
+        ? new Date(Date.now() + HOST_REASSIGN_GRACE_MS).toISOString()
+        : null;
+  }
   ensureHost(room, true);
 }
 
 function updateConfig(room, token, config) {
   const host = requireHost(room, token);
   ensureConfigEditable(room);
-  const startingStack = parseIntStrict(config.startingStack, "初始筹码");
-  const smallBlind = parseIntStrict(config.smallBlind, "小盲");
-  const bigBlind = parseIntStrict(config.bigBlind, "大盲");
+  const startingStack = parseIntStrict(config.startingStack ?? room.config.startingStack, "初始筹码");
+  const smallBlind = parseIntStrict(config.smallBlind ?? room.config.smallBlind, "小盲");
+  const bigBlind = parseIntStrict(config.bigBlind ?? room.config.bigBlind, "大盲");
+  const actionTimeout = parseIntStrict(config.actionTimeout ?? room.config.actionTimeout, "行动限时");
 
   if (startingStack < 100 || startingStack > 100000000) {
     throw new Error("初始筹码需要在 100 到 100000000 之间");
@@ -147,12 +215,16 @@ function updateConfig(room, token, config) {
   if (bigBlind > startingStack) {
     throw new Error("大盲不能大于初始筹码");
   }
+  if (actionTimeout < MIN_ACTION_TIMEOUT_SECONDS || actionTimeout > MAX_ACTION_TIMEOUT_SECONDS) {
+    throw new Error(`行动限时需要在 ${MIN_ACTION_TIMEOUT_SECONDS} 到 ${MAX_ACTION_TIMEOUT_SECONDS} 秒之间`);
+  }
 
   room.config.startingStack = startingStack;
   room.config.smallBlind = smallBlind;
   room.config.bigBlind = bigBlind;
+  room.config.actionTimeout = actionTimeout;
   room.minRaise = bigBlind;
-  addLog(room, `${host.nickname} 更新房间配置：${startingStack} 筹码 / ${smallBlind}-${bigBlind} 盲注`);
+  addLog(room, `${host.nickname} 更新房间配置：${startingStack} 筹码 / ${smallBlind}-${bigBlind} 盲注 / ${actionTimeout} 秒行动`);
 }
 
 function seatPlayer(room, token, seat) {
@@ -161,7 +233,7 @@ function seatPlayer(room, token, seat) {
   if (room.seats[seatIndex] && room.seats[seatIndex] !== player.id) {
     throw new Error("该座位已经有人");
   }
-  if (player.seat !== null && player.seat !== seatIndex && player.inHand && ACTIVE_STATUSES.has(room.status)) {
+  if (player.seat !== null && player.seat !== seatIndex && player.inHand && isHandLocked(room)) {
     throw new Error("牌局进行中不能换座");
   }
   if (player.seat !== null && player.seat !== seatIndex) {
@@ -175,7 +247,7 @@ function seatPlayer(room, token, seat) {
 function leaveSeat(room, token) {
   const player = requirePlayer(room, token);
   if (player.seat === null) return;
-  if (player.inHand && ACTIVE_STATUSES.has(room.status)) {
+  if (player.inHand && isHandLocked(room)) {
     throw new Error("牌局进行中不能离座");
   }
   room.seats[player.seat] = null;
@@ -196,11 +268,133 @@ function setPlayerStack(room, token, playerId, stack) {
   addLog(room, `${host.nickname} 将 ${target.nickname} 的筹码调整为 ${value}`);
 }
 
+function transferHost(room, token, playerId) {
+  const host = requireHost(room, token);
+  const target = room.players[playerId];
+  if (!target) throw new Error("玩家不存在");
+  if (target.id === host.id) throw new Error("不能转让给自己");
+  if (!target.connected) throw new Error("只能转让给在线玩家");
+
+  room.hostPlayerId = target.id;
+  room.hostGraceOnDisconnect = true;
+  room.hostReassignGraceUntil = null;
+  target.hostDisconnectedAt = null;
+  for (const player of Object.values(room.players)) {
+    player.isHost = player.id === target.id;
+  }
+  addLog(room, `${host.nickname} 将房主转让给 ${target.nickname}`);
+  return target;
+}
+
 function startHand(room, token) {
   const host = requireHost(room, token);
+  beginHand(room, `${host.nickname} 发起开局`);
+}
+
+function pauseRoom(room, token) {
+  const host = requireHost(room, token);
+  pauseCurrentState(room, `${host.nickname} 暂停牌局`, {
+    auto: false,
+    byPlayerId: host.id,
+    byNickname: host.nickname
+  });
+}
+
+function resumeRoom(room, token) {
+  const host = requireHost(room, token);
+  resumePausedState(room, `${host.nickname} 继续牌局`);
+}
+
+function setNextHandMode(room, token, mode) {
+  const host = requireHost(room, token);
+  const nextMode = String(mode || "");
+  if (!NEXT_HAND_MODES.has(nextMode)) {
+    throw new Error("下一手模式不正确");
+  }
+  if (room.nextHandMode === nextMode) return;
+
+  room.nextHandMode = nextMode;
+  if (nextMode === "manual") {
+    room.nextHandAt = null;
+    if (room.pause?.status === "handComplete") {
+      room.pause.nextHandRemainingMs = null;
+    }
+  } else if (room.status === "handComplete") {
+    scheduleNextHand(room);
+  } else if (room.pause?.status === "handComplete") {
+    room.pause.nextHandRemainingMs = AUTO_NEXT_HAND_DELAY_MS;
+  }
+  addLog(room, `${host.nickname} 将下一手模式切换为${nextMode === "auto" ? "自动" : "手动"}`);
+}
+
+function restartGame(room, token) {
+  const host = requireHost(room, token);
+  resetHandState(room);
+  room.status = "waiting";
+  room.handNo = 0;
+  room.dealerSeat = null;
+  room.handHistory = [];
+  room.pause = null;
+
+  for (const player of Object.values(room.players)) {
+    player.stack = room.config.startingStack;
+    player.inHand = false;
+    player.folded = false;
+    player.allIn = false;
+    player.acted = false;
+    player.currentBet = 0;
+    player.totalBet = 0;
+    player.holeCards = [];
+    player.lastAction = "";
+    player.pendingRemoval = false;
+    player.winStreak = 0;
+    player.bestWinStreak = 0;
+  }
+
+  addLog(room, `${host.nickname} 重开一局`);
+}
+
+function kickOfflinePlayer(room, token, playerId) {
+  const actor = requirePlayer(room, token);
+  const target = room.players[playerId];
+  if (!target) throw new Error("玩家不存在");
+  if (target.connected) throw new Error("只能踢出不在线的玩家");
+
+  if (target.inHand && isHandLocked(room)) {
+    target.pendingRemoval = true;
+    if (ACTIVE_STATUSES.has(room.status) && !target.folded && !target.allIn) {
+      target.folded = true;
+      target.acted = true;
+      target.lastAction = "离线被踢出（弃牌）";
+      addLog(room, `${actor.nickname} 踢出了离线玩家 ${target.nickname}，本手按弃牌处理`);
+      settleAfterForcedFold(room, target.seat);
+    } else {
+      addLog(room, `${actor.nickname} 踢出了离线玩家 ${target.nickname}，本手结束后离座`);
+    }
+    return;
+  }
+
+  removePlayer(room, target);
+  ensureHost(room, true);
+  addLog(room, `${actor.nickname} 踢出了离线玩家 ${target.nickname}`);
+}
+
+function autoStartHand(room) {
+  if (ACTIVE_STATUSES.has(room.status)) return false;
+  if (room.nextHandMode !== "auto") return false;
+  beginHand(room, "系统自动开局");
+  return true;
+}
+
+function beginHand(room, startReason) {
   if (ACTIVE_STATUSES.has(room.status)) {
     throw new Error("当前手牌还没有结束");
   }
+  if (room.status === PAUSED_STATUS) {
+    throw new Error("牌局已暂停，请先继续");
+  }
+
+  purgePendingRemovedPlayers(room);
 
   const activeSeats = occupiedSeats(room).filter(({ player }) => player.stack > 0);
   if (activeSeats.length < 2) {
@@ -220,7 +414,9 @@ function startHand(room, token) {
   room.minRaise = room.config.bigBlind;
   room.smallBlindSeat = null;
   room.bigBlindSeat = null;
-  room.actionSeat = null;
+  room.nextHandAt = null;
+  room.pause = null;
+  setActionSeat(room, null);
 
   for (const player of Object.values(room.players)) {
     player.inHand = player.seat !== null && player.stack > 0;
@@ -247,7 +443,7 @@ function startHand(room, token) {
   }
 
   dealHoleCards(room);
-  addLog(room, `第 ${room.handNo} 手牌开始，${host.nickname} 发起开局`);
+  addLog(room, `第 ${room.handNo} 手牌开始，${startReason}`);
   postBlind(room, room.smallBlindSeat, room.config.smallBlind, "小盲");
   postBlind(room, room.bigBlindSeat, room.config.bigBlind, "大盲");
 
@@ -255,12 +451,37 @@ function startHand(room, token) {
     player.acted = false;
   }
 
-  room.actionSeat = nextSeatAfter(room, room.bigBlindSeat, needsAction(room));
+  setActionSeat(room, nextSeatAfter(room, room.bigBlindSeat, needsAction(room)));
   advanceIfNeeded(room, room.bigBlindSeat);
 }
 
 function applyAction(room, token, action, amount) {
   const player = requirePlayer(room, token);
+  performAction(room, player, action, amount, false);
+}
+
+function applyTimeoutAction(room, currentMs = Date.now()) {
+  if (!ACTIVE_STATUSES.has(room.status) || room.actionSeat === null || !room.actionDeadlineAt) {
+    return false;
+  }
+
+  const deadlineMs = Date.parse(room.actionDeadlineAt);
+  if (!Number.isFinite(deadlineMs) || deadlineMs > currentMs) {
+    return false;
+  }
+
+  const player = playerAt(room, room.actionSeat);
+  if (!player || !player.inHand || player.folded || player.allIn) {
+    advanceIfNeeded(room, room.actionSeat);
+    return true;
+  }
+
+  const legal = legalActionsFor(room, player);
+  performAction(room, player, legal.canCheck ? "check" : "fold", undefined, true);
+  return true;
+}
+
+function performAction(room, player, action, amount, timedOut) {
   if (!ACTIVE_STATUSES.has(room.status)) {
     throw new Error("当前没有进行中的手牌");
   }
@@ -277,13 +498,13 @@ function applyAction(room, token, action, amount) {
   if (action === "fold") {
     player.folded = true;
     player.acted = true;
-    player.lastAction = "弃牌";
-    addLog(room, `${player.nickname} 弃牌`);
+    player.lastAction = timedOut ? "超时弃牌" : "弃牌";
+    addLog(room, `${player.nickname} ${player.lastAction}`);
   } else if (action === "check") {
     if (toCall !== 0) throw new Error("当前不能过牌");
     player.acted = true;
-    player.lastAction = "过牌";
-    addLog(room, `${player.nickname} 过牌`);
+    player.lastAction = timedOut ? "超时过牌" : "过牌";
+    addLog(room, `${player.nickname} ${player.lastAction}`);
   } else if (action === "call") {
     if (toCall <= 0) throw new Error("当前不需要跟注");
     const paid = commitBet(player, toCall);
@@ -366,7 +587,7 @@ function advanceIfNeeded(room, fromSeat) {
     return;
   }
 
-  room.actionSeat = nextSeatAfter(room, fromSeat, needsAction(room));
+  setActionSeat(room, nextSeatAfter(room, fromSeat, needsAction(room)));
 }
 
 function moveToNextStreet(room) {
@@ -401,7 +622,7 @@ function moveToNextStreet(room) {
     return;
   }
 
-  room.actionSeat = nextSeatAfter(room, room.dealerSeat, needsAction(room));
+  setActionSeat(room, nextSeatAfter(room, room.dealerSeat, needsAction(room)));
 }
 
 function resetStreetBets(room) {
@@ -438,14 +659,18 @@ function finishByFold(room, winner) {
   const pot = potTotal(room);
   winner.stack += pot;
   room.status = "handComplete";
-  room.actionSeat = null;
+  setActionSeat(room, null);
   room.showdown = false;
   room.lastPot = pot;
   room.pots = [{ amount: pot, winners: [winner.id], eligible: [winner.id], handName: "未摊牌" }];
   room.winners = [{ playerId: winner.id, nickname: winner.nickname, amount: pot, handName: "未摊牌" }];
   winner.lastAction = `赢得 ${pot}`;
   addLog(room, `${winner.nickname} 赢得底池 ${pot}`);
+  updateWinStreaks(room);
   saveHandHistory(room);
+  scheduleNextHand(room);
+  purgePendingRemovedPlayers(room);
+  ensureHost(room, true);
 }
 
 function finishShowdown(room) {
@@ -493,12 +718,41 @@ function finishShowdown(room) {
   }
 
   room.status = "handComplete";
-  room.actionSeat = null;
+  setActionSeat(room, null);
   room.showdown = true;
   room.lastPot = potTotal(room);
   room.pots = pots;
   room.winners = winnerRows;
+  updateWinStreaks(room);
   saveHandHistory(room);
+  scheduleNextHand(room);
+  purgePendingRemovedPlayers(room);
+  ensureHost(room, true);
+}
+
+function updateWinStreaks(room) {
+  const winnerIds = new Set(room.winners.map((winner) => winner.playerId));
+  for (const player of handPlayers(room)) {
+    if (winnerIds.has(player.id)) {
+      player.winStreak = (player.winStreak || 0) + 1;
+      player.bestWinStreak = Math.max(player.bestWinStreak || 0, player.winStreak);
+    } else {
+      player.winStreak = 0;
+    }
+  }
+
+  for (const winner of room.winners) {
+    const player = room.players[winner.playerId];
+    winner.winStreak = player?.winStreak || 0;
+    winner.fireLevel = fireLevelForStreak(winner.winStreak);
+  }
+}
+
+function fireLevelForStreak(streak) {
+  if (streak >= 5) return 3;
+  if (streak >= 3) return 2;
+  if (streak >= 2) return 1;
+  return 0;
 }
 
 function saveHandHistory(room) {
@@ -513,6 +767,175 @@ function saveHandHistory(room) {
     bigBlind: room.config.bigBlind
   });
   room.handHistory = room.handHistory.slice(0, 80);
+}
+
+function setActionSeat(room, seat) {
+  room.actionSeat = seat;
+  if (ACTIVE_STATUSES.has(room.status) && seat !== null) {
+    room.actionDeadlineAt = new Date(Date.now() + room.config.actionTimeout * 1000).toISOString();
+  } else {
+    room.actionDeadlineAt = null;
+  }
+}
+
+function scheduleNextHand(room) {
+  room.nextHandAt =
+    room.nextHandMode === "auto" ? new Date(Date.now() + AUTO_NEXT_HAND_DELAY_MS).toISOString() : null;
+}
+
+function advanceRoomClock(room, currentMs = Date.now()) {
+  let changed = false;
+
+  if (room.status === PAUSED_STATUS) {
+    if (room.pause?.auto && hasConnectedSeatedPlayer(room)) {
+      resumePausedState(room, "系统自动继续牌局", { currentMs });
+      changed = true;
+    }
+    return changed;
+  }
+
+  if (ACTIVE_STATUSES.has(room.status) && !hasConnectedSeatedPlayer(room)) {
+    pauseCurrentState(room, "牌局自动暂停：没有在线入座玩家", { auto: true, currentMs });
+    return true;
+  }
+
+  if (
+    room.status === "handComplete" &&
+    room.nextHandMode === "auto" &&
+    room.nextHandAt &&
+    !hasConnectedSeatedPlayer(room)
+  ) {
+    pauseCurrentState(room, "自动下一手暂停：没有在线入座玩家", { auto: true, currentMs });
+    return true;
+  }
+
+  if (
+    room.status === "handComplete" &&
+    room.nextHandMode === "auto" &&
+    !room.nextHandAt &&
+    hasConnectedSeatedPlayer(room) &&
+    canStartAnotherHand(room)
+  ) {
+    scheduleNextHand(room);
+    addLog(room, "自动下一手恢复：已有在线入座玩家");
+    return true;
+  }
+
+  if (applyTimeoutAction(room, currentMs)) {
+    changed = true;
+  }
+
+  const nextHandMs = Date.parse(room.nextHandAt || "");
+  if (
+    room.status === "handComplete" &&
+    room.nextHandMode === "auto" &&
+    Number.isFinite(nextHandMs) &&
+    nextHandMs <= currentMs
+  ) {
+    if (!hasConnectedSeatedPlayer(room)) {
+      pauseCurrentState(room, "自动下一手暂停：没有在线入座玩家", { auto: true, currentMs });
+    } else {
+      try {
+        autoStartHand(room);
+      } catch (error) {
+        room.nextHandAt = null;
+        addLog(room, `自动开局暂停：${error.message}`);
+      }
+    }
+    changed = true;
+  }
+
+  return changed;
+}
+
+function pauseCurrentState(room, reason, options = {}) {
+  if (room.status === PAUSED_STATUS) return false;
+  if (!isPausableStatus(room.status)) {
+    throw new Error("当前状态不能暂停");
+  }
+
+  const currentMs = options.currentMs ?? Date.now();
+  room.pause = {
+    status: room.status,
+    actionSeat: room.actionSeat,
+    actionRemainingMs: remainingMs(room.actionDeadlineAt, currentMs),
+    nextHandRemainingMs: remainingMs(room.nextHandAt, currentMs),
+    reason,
+    auto: Boolean(options.auto),
+    byPlayerId: options.byPlayerId || null,
+    byNickname: options.byNickname || null,
+    at: now()
+  };
+  room.status = PAUSED_STATUS;
+  room.actionDeadlineAt = null;
+  room.nextHandAt = null;
+  addLog(room, reason);
+  return true;
+}
+
+function resumePausedState(room, reason, options = {}) {
+  if (room.status !== PAUSED_STATUS || !room.pause) {
+    throw new Error("牌局当前没有暂停");
+  }
+
+  const paused = room.pause;
+  if ((ACTIVE_STATUSES.has(paused.status) || paused.status === "handComplete") && !hasConnectedSeatedPlayer(room)) {
+    throw new Error("至少需要一名在线入座玩家才能继续");
+  }
+
+  const currentMs = options.currentMs ?? Date.now();
+  room.status = paused.status || "waiting";
+  room.pause = null;
+
+  if (ACTIVE_STATUSES.has(room.status)) {
+    room.actionSeat = Number.isInteger(paused.actionSeat) ? paused.actionSeat : room.actionSeat;
+    const player = room.actionSeat === null ? null : playerAt(room, room.actionSeat);
+    if (!player || !player.inHand || player.folded || player.allIn) {
+      advanceIfNeeded(room, room.actionSeat);
+    } else {
+      room.actionDeadlineAt = new Date(
+        currentMs + restoreDelayMs(paused.actionRemainingMs, room.config.actionTimeout * 1000)
+      ).toISOString();
+    }
+  } else {
+    room.actionDeadlineAt = null;
+    if (room.status === "handComplete" && room.nextHandMode === "auto") {
+      room.nextHandAt = new Date(
+        currentMs + restoreDelayMs(paused.nextHandRemainingMs, AUTO_NEXT_HAND_DELAY_MS)
+      ).toISOString();
+    } else {
+      room.nextHandAt = null;
+    }
+  }
+
+  addLog(room, reason);
+  return true;
+}
+
+function remainingMs(value, currentMs) {
+  const deadlineMs = Date.parse(value || "");
+  return Number.isFinite(deadlineMs) ? Math.max(0, deadlineMs - currentMs) : null;
+}
+
+function restoreDelayMs(value, fallbackMs) {
+  const delay = Number(value);
+  if (!Number.isFinite(delay) || delay <= 0) return fallbackMs;
+  return Math.max(1000, Math.round(delay));
+}
+
+function sendChatMessage(room, token, rawMessage) {
+  const player = requirePlayer(room, token);
+  const message = cleanChatMessage(rawMessage);
+  const item = {
+    id: `m_${crypto.randomUUID()}`,
+    playerId: player.id,
+    nickname: player.nickname,
+    message,
+    at: now()
+  };
+  room.chatMessages.push(item);
+  room.chatMessages = room.chatMessages.slice(-200);
+  return item;
 }
 
 function buildPots(players) {
@@ -536,6 +959,64 @@ function buildPots(players) {
   return pots;
 }
 
+function resetHandState(room) {
+  room.board = [];
+  room.deck = [];
+  room.burnCards = [];
+  room.showdown = false;
+  room.lastPot = 0;
+  room.pots = [];
+  room.winners = [];
+  room.currentBet = 0;
+  room.minRaise = room.config.bigBlind;
+  room.smallBlindSeat = null;
+  room.bigBlindSeat = null;
+  room.actionSeat = null;
+  room.actionDeadlineAt = null;
+  room.nextHandAt = null;
+}
+
+function settleAfterForcedFold(room, foldedSeat) {
+  const livePlayers = handPlayers(room).filter((player) => !player.folded);
+  if (livePlayers.length === 1) {
+    finishByFold(room, livePlayers[0]);
+    return;
+  }
+  if (room.actionSeat === foldedSeat || isBettingComplete(room)) {
+    advanceIfNeeded(room, foldedSeat);
+  }
+}
+
+function isPausableStatus(status) {
+  return status === "waiting" || status === "handComplete" || ACTIVE_STATUSES.has(status);
+}
+
+function isHandLocked(room) {
+  return ACTIVE_STATUSES.has(room.status) || (room.status === PAUSED_STATUS && ACTIVE_STATUSES.has(room.pause?.status));
+}
+
+function canStartAnotherHand(room) {
+  return occupiedSeats(room).filter(({ player }) => player.stack > 0).length >= 2;
+}
+
+function removePlayer(room, player) {
+  if (player.seat !== null && room.seats[player.seat] === player.id) {
+    room.seats[player.seat] = null;
+  }
+  delete room.players[player.id];
+  if (room.hostPlayerId === player.id) {
+    room.hostPlayerId = null;
+  }
+}
+
+function purgePendingRemovedPlayers(room) {
+  for (const player of Object.values(room.players)) {
+    if (player.pendingRemoval) {
+      removePlayer(room, player);
+    }
+  }
+}
+
 function getClientState(room, token) {
   ensureHost(room, true);
   const viewer = playerByToken(room, token);
@@ -557,13 +1038,36 @@ function getClientState(room, token) {
       folded: player.folded,
       allIn: player.allIn,
       acted: player.acted,
+      pendingRemoval: player.pendingRemoval,
+      winStreak: player.winStreak || 0,
+      bestWinStreak: player.bestWinStreak || 0,
+      fireLevel: fireLevelForStreak(player.winStreak || 0),
       currentBet: player.currentBet,
       totalBet: player.totalBet,
       lastAction: player.lastAction,
       cards: visibleCards(room, viewer, player)
     };
   });
+  const players = Object.values(room.players)
+    .map((player) => ({
+      id: player.id,
+      nickname: player.nickname,
+      seat: player.seat,
+      connected: player.connected,
+      isHost: player.isHost,
+      winStreak: player.winStreak || 0,
+      bestWinStreak: player.bestWinStreak || 0,
+      fireLevel: fireLevelForStreak(player.winStreak || 0)
+    }))
+    .sort((a, b) => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      if (a.seat === null && b.seat !== null) return 1;
+      if (a.seat !== null && b.seat === null) return -1;
+      if (a.seat !== null && b.seat !== null) return a.seat - b.seat;
+      return a.nickname.localeCompare(b.nickname, "zh-CN");
+    });
 
+  const canAct = Boolean(viewer && viewer.seat === room.actionSeat && ACTIVE_STATUSES.has(room.status));
   const me = viewer
     ? {
         id: viewer.id,
@@ -571,8 +1075,8 @@ function getClientState(room, token) {
         seat: viewer.seat,
         stack: viewer.stack,
         isHost: viewer.isHost,
-        canAct: viewer.seat === room.actionSeat && ACTIVE_STATUSES.has(room.status),
-        legalActions: viewer.seat === room.actionSeat ? legalActionsFor(room, viewer) : null
+        canAct,
+        legalActions: canAct ? legalActionsFor(room, viewer) : null
       }
     : null;
 
@@ -582,25 +1086,42 @@ function getClientState(room, token) {
       status: room.status,
       statusLabel: statusLabel(room.status),
       handNo: room.handNo,
+      nextHandMode: room.nextHandMode,
       config: room.config,
       dealerSeat: room.dealerSeat,
       smallBlindSeat: room.smallBlindSeat,
       bigBlindSeat: room.bigBlindSeat,
       actionSeat: room.actionSeat,
+      actionDeadlineAt: room.actionDeadlineAt,
+      nextHandAt: room.nextHandAt,
       currentBet: room.currentBet,
       minRaise: room.minRaise,
       board: room.board,
-      pot: ACTIVE_STATUSES.has(room.status) ? potTotal(room) : room.lastPot,
+      pot: isHandLocked(room) ? potTotal(room) : room.lastPot,
       showdown: room.showdown,
       winners: room.winners,
       pots: room.pots,
+      pause: room.pause
+        ? {
+            status: room.pause.status,
+            statusLabel: statusLabel(room.pause.status),
+            reason: room.pause.reason,
+            auto: Boolean(room.pause.auto),
+            byPlayerId: room.pause.byPlayerId || null,
+            byNickname: room.pause.byNickname || null,
+            at: room.pause.at
+          }
+        : null,
       seatedCount: seats.filter(Boolean).length,
       activeCount: handPlayers(room).filter((player) => player.inHand && !player.folded).length
     },
     me,
     seats,
+    players,
+    chatMessages: room.chatMessages.slice(-100),
     logs: room.logs.slice(-80).reverse(),
-    handHistory: room.handHistory.slice(0, 25)
+    handHistory: room.handHistory.slice(0, 25),
+    serverNow: now()
   };
 }
 
@@ -608,15 +1129,18 @@ function ensureHost(room, shouldLog) {
   const players = Object.values(room.players);
   if (players.length === 0) return;
 
-  const onlineHost = players.find((player) => player.isHost && player.connected);
-  if (onlineHost) {
+  const connectedPlayers = players.filter((player) => player.connected);
+  const currentHost =
+    (room.hostPlayerId && room.players[room.hostPlayerId]) || players.find((player) => player.isHost) || null;
+
+  if (currentHost && shouldKeepCurrentHost(room, currentHost, connectedPlayers.length > 0)) {
+    room.hostPlayerId = currentHost.id;
     for (const player of players) {
-      player.isHost = player.id === onlineHost.id;
+      player.isHost = player.id === currentHost.id;
     }
     return;
   }
 
-  const currentHost = players.find((player) => player.isHost);
   const nextHost =
     players.find((player) => player.connected && player.seat !== null) ||
     players.find((player) => player.connected) ||
@@ -624,12 +1148,23 @@ function ensureHost(room, shouldLog) {
     players[0];
 
   const changed = !currentHost || currentHost.id !== nextHost.id;
+  room.hostPlayerId = nextHost.id;
+  room.hostGraceOnDisconnect = false;
+  room.hostReassignGraceUntil = null;
   for (const player of players) {
     player.isHost = player.id === nextHost.id;
   }
   if (changed && shouldLog) {
     addLog(room, `${nextHost.nickname} 成为房主`);
   }
+}
+
+function shouldKeepCurrentHost(room, host, hasConnectedPlayers) {
+  if (host.connected) return true;
+  if (!hasConnectedPlayers) return true;
+
+  const graceUntilMs = Date.parse(room.hostReassignGraceUntil || "");
+  return Number.isFinite(graceUntilMs) && Date.now() < graceUntilMs;
 }
 
 function visibleCards(room, viewer, player) {
@@ -867,6 +1402,10 @@ function occupiedSeats(room) {
     .sort(compareSeat);
 }
 
+function hasConnectedSeatedPlayer(room) {
+  return occupiedSeats(room).some(({ player }) => player.connected);
+}
+
 function handPlayers(room) {
   return Object.values(room.players).filter((player) => player.inHand);
 }
@@ -930,6 +1469,12 @@ function cleanNickname(value) {
   return name;
 }
 
+function cleanChatMessage(value) {
+  const message = String(value || "").trim().replace(/\s+/g, " ").slice(0, 200);
+  if (!message) throw new Error("消息不能为空");
+  return message;
+}
+
 function parseSeat(value) {
   const seat = Number(value);
   if (!Number.isInteger(seat) || seat < 0 || seat >= MAX_SEATS) {
@@ -946,8 +1491,12 @@ function parseIntStrict(value, label) {
   return number;
 }
 
+function clampNumber(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
 function ensureConfigEditable(room) {
-  if (ACTIVE_STATUSES.has(room.status)) {
+  if (ACTIVE_STATUSES.has(room.status) || room.status === PAUSED_STATUS) {
     throw new Error("牌局进行中不能修改");
   }
 }
@@ -965,7 +1514,8 @@ function statusLabel(status) {
       flop: "翻牌",
       turn: "转牌",
       river: "河牌",
-      handComplete: "本手结束"
+      handComplete: "本手结束",
+      paused: "已暂停"
     }[status] || status
   );
 }
@@ -976,17 +1526,27 @@ function now() {
 
 module.exports = {
   ACTIVE_STATUSES,
+  advanceRoomClock,
   applyAction,
+  applyTimeoutAction,
+  autoStartHand,
   compareEvaluations,
   createRoom,
   evaluateSeven,
   getClientState,
   joinRoom,
+  kickOfflinePlayer,
   leaveSeat,
   normalizeRoom,
+  pauseRoom,
+  restartGame,
+  resumeRoom,
   seatPlayer,
+  sendChatMessage,
   setConnected,
+  setNextHandMode,
   setPlayerStack,
   startHand,
+  transferHost,
   updateConfig
 };
